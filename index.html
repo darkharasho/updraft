@@ -1,0 +1,746 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Updraft</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060f;overflow:hidden;touch-action:none;user-select:none}
+  canvas{display:block;width:100%;height:100%;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// Updraft — guide paper lanterns with the wind you draw, light the stars, wake the constellations.
+// Six constellations make a night; dawn closes it and a new night begins.
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+
+const CELL = 28;          // wind grid cell size (px)
+const MAXW = 520;         // max wind speed (px/s)
+const MAX_LANTERNS = 30;
+const NIGHT_LEN = 6;      // constellations per night
+const DAWN_LEN = 17.5;    // seconds of the dawn sequence
+
+// ---------- saved state ----------
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('updraft.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('updraft.' + k, JSON.stringify(v)); } catch (e) { } },
+};
+let woken = +store.get('woken', 0);
+let night = +store.get('night', 1);
+let sky = store.get('sky', []);          // this night's woken constellations
+if (!Array.isArray(sky)) sky = [];
+let muted = !!store.get('muted', false);
+
+// ---------- world ----------
+let W, H, DPR, GW, GH, wx, wy, tx, ty;
+let lanterns = [], moths = [], motes = [], sparks = [], bgStars = [], houses = [], trail = [];
+let farHill = [], nearHill = [];
+let con = null, time = 0, spawnTimer = 0, mothTimer = 4, hintAlpha = 1, dragged = 0;
+let gust = null, gustTimer = 10, msg = null, hover = null;
+let phase = 'night', dawnT = 0, dawnReset = false;
+let moon = { x: 0, y: 0, set: false };
+
+// lantern/star colours: amber, sea-glass, rose
+const PAL = [{ h: 28, s: 10 }, { h: 186, s: 8 }, { h: 328, s: 8 }];
+const stage = () => sky.length;                          // 0..5 within the night
+const colorsFor = i => i >= 4 ? 3 : i >= 2 ? 2 : 1;
+const mothsFor = i => i >= 4 ? 3 : i >= 3 ? 2 : i >= 2 ? 1 : 0;
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const groundY = x => H - 46 + Math.sin(x * 0.006 + 2) * 9 + Math.sin(x * 0.017) * 4;
+
+// ---------- scene ----------
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  GW = Math.ceil(W / CELL) + 2; GH = Math.ceil(H / CELL) + 2;
+  const n = GW * GH;
+  wx = new Float32Array(n); wy = new Float32Array(n);
+  tx = new Float32Array(n); ty = new Float32Array(n);
+  buildScene();
+  moon.set = false;
+}
+
+function buildScene() {
+  bgStars = [];
+  const count = Math.round(W * H / 6000);
+  for (let i = 0; i < count; i++)
+    bgStars.push({ x: rand(0, W), y: rand(0, H * 0.75), r: rand(0.3, 1.2), p: rand(0, 6.28), s: rand(0.5, 2) });
+
+  farHill = []; nearHill = [];
+  for (let x = -20; x <= W + 20; x += 16) {
+    farHill.push([x, H * 0.80 + Math.sin(x * 0.004 + 1) * 22 + Math.sin(x * 0.013) * 10]);
+    nearHill.push([x, groundY(x)]);
+  }
+
+  houses = [];
+  let x = rand(-10, 30);
+  while (x < W) {
+    if (Math.random() < 0.82) {
+      const w = rand(30, 56), h = rand(22, 40);
+      const base = groundY(x + w / 2) + 6;
+      const wins = [];
+      const nw = w > 44 ? 2 : 1;
+      for (let i = 0; i < nw; i++)
+        wins.push({ x: x + w * (nw === 1 ? 0.5 : 0.3 + i * 0.4) - 3, y: base - h * 0.6, on: Math.random() < 0.8, f: rand(0, 6.28) });
+      houses.push({ x, w, h, base, roof: h * rand(0.4, 0.6), wins });
+      x += w + rand(4, 26);
+    } else x += rand(40, 90);
+  }
+
+  motes = [];
+  for (let i = 0; i < 240; i++) motes.push(newMote());
+}
+
+function newMote() {
+  return { x: rand(0, W), y: rand(0, H * 0.9), px: NaN, py: 0, life: rand(3, 8), age: 0, spd: 0 };
+}
+
+// ---------- wind field ----------
+function sample(x, y) {
+  const fx = clamp(x / CELL, 0, GW - 1.001), fy = clamp(y / CELL, 0, GH - 1.001);
+  const i = fx | 0, j = fy | 0, u = fx - i, v = fy - j;
+  const a = j * GW + i, b = a + 1, c = a + GW, d = c + 1;
+  return [
+    (wx[a] * (1 - u) + wx[b] * u) * (1 - v) + (wx[c] * (1 - u) + wx[d] * u) * v,
+    (wy[a] * (1 - u) + wy[b] * u) * (1 - v) + (wy[c] * (1 - u) + wy[d] * u) * v,
+  ];
+}
+
+function push(x, y, vx, vy) {
+  const R = 95, r = Math.ceil(R / CELL);
+  const ci = Math.round(x / CELL), cj = Math.round(y / CELL);
+  for (let j = cj - r; j <= cj + r; j++) for (let i = ci - r; i <= ci + r; i++) {
+    if (i < 0 || j < 0 || i >= GW || j >= GH) continue;
+    const dx = i * CELL - x, dy = j * CELL - y, d2 = dx * dx + dy * dy;
+    if (d2 > R * R) continue;
+    const f = 1 - Math.sqrt(d2) / R, k = j * GW + i;
+    wx[k] += vx * f * 0.14; wy[k] += vy * f * 0.14;
+    const m = Math.hypot(wx[k], wy[k]);
+    if (m > MAXW) { wx[k] *= MAXW / m; wy[k] *= MAXW / m; }
+  }
+}
+
+function stepWind(dt) {
+  const decay = Math.pow(0.42, dt);
+  for (let j = 1; j < GH - 1; j++) for (let i = 1; i < GW - 1; i++) {
+    const k = j * GW + i;
+    tx[k] = (wx[k] * 0.6 + (wx[k - 1] + wx[k + 1] + wx[k - GW] + wx[k + GW]) * 0.1) * decay;
+    ty[k] = (wy[k] * 0.6 + (wy[k - 1] + wy[k + 1] + wy[k - GW] + wy[k + GW]) * 0.1) * decay;
+  }
+  [wx, tx] = [tx, wx]; [wy, ty] = [ty, wy];
+}
+
+const breeze = (x, y) => 10 * Math.sin(time * 0.11 + y * 0.004) + 5 * Math.sin(time * 0.37 + x * 0.003);
+
+function gustAt(y) {
+  if (!gust) return 0;
+  const env = Math.sin(Math.PI * gust.t / gust.dur), b = (y - gust.y) / gust.h;
+  return gust.dir * 150 * env * Math.exp(-b * b);
+}
+
+// ---------- constellations ----------
+const ADJ = ['Sleeping', 'Wandering', 'Lesser', 'Patient', 'Hollow', 'Silver', 'Drowsy', 'Northern',
+  'Forgotten', 'Little', 'Quiet', 'Crooked', 'Borrowed', 'Gentle', 'Last', 'Lantern-Bearing'];
+const NOUN = ['Heron', 'Kettle', 'Fox', 'Teapot', 'Moth', 'Ferry', 'Lighthouse', 'Snail', 'Owl',
+  'Kite', 'Whale', 'Bellflower', 'Mitten', 'Ladder', 'Wheelbarrow', 'Accordion', 'Hare', 'Lamplighter'];
+
+function newConstellation() {
+  const idx = stage();
+  const n = Math.min(7, 4 + Math.floor(idx / 2));
+  const S = Math.min(W, H), pts = [], edges = [];
+  for (let attempt = 0; attempt < 300 && pts.length < n; attempt++) {
+    let x, y, from = -1;
+    if (pts.length === 0) { x = rand(0.18, 0.82) * W; y = rand(0.12, 0.45) * H; }
+    else {
+      from = Math.random() < 0.3 ? (Math.random() * pts.length) | 0 : pts.length - 1;
+      const a = rand(0, Math.PI * 2), d = rand(0.09, 0.17) * S;
+      x = pts[from].x + Math.cos(a) * d; y = pts[from].y + Math.sin(a) * d;
+    }
+    if (x < W * 0.07 || x > W * 0.93 || y < H * 0.07 || y > H * 0.6) continue;
+    if (pts.some(p => Math.hypot(p.x - x, p.y - y) < S * 0.07)) continue;
+    // keep clear of constellations already woken tonight, while there's room
+    if (attempt < 200 && sky.some(c => c.pts.some(([u, v]) => Math.hypot(u * W - x, v * H - y) < S * 0.05))) continue;
+    if (attempt === 120 && pts.length === 1) { pts.length = 0; continue; } // bad start: begin again
+    if (from >= 0) edges.push([from, pts.length]);
+    pts.push({ x, y, lit: false, litT: 0 });
+  }
+  for (const p of pts) { p.u = p.x / W; p.v = p.y / H; }
+  const nc = colorsFor(idx);
+  pts.forEach((p, i) => { p.c = nc === 1 ? 0 : (i < nc ? i : (Math.random() * nc) | 0); });
+  // shuffle colours so the "one of each" guarantee isn't always at the head of the chain
+  for (let i = pts.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [pts[i].c, pts[j].c] = [pts[j].c, pts[i].c]; }
+  const name = 'The ' + ADJ[(Math.random() * ADJ.length) | 0] + ' ' + NOUN[(Math.random() * NOUN.length) | 0];
+  con = { pts, edges, name, state: 'open', t: 0, born: time };
+
+  if (night === 1) {
+    if (idx === 2) say('lanterns now only wake stars of their own colour');
+    if (idx === 3) say('moths love lanterns — blow them away');
+    if (idx === 4) say('the wind is picking up, and a third colour rises');
+  }
+}
+
+function starPos(p) { return [p.u * W, p.v * H]; }
+
+// ---------- night & dawn ----------
+function startDawn() {
+  phase = 'dawn'; dawnT = 0; dawnReset = false; con = null;
+  dawnSong();
+}
+
+function resetNight() {
+  const names = sky.map(c => c.name);
+  const nights = store.get('nights', []);
+  nights.push({ night, names });
+  store.set('nights', nights.slice(-30));
+  night++; store.set('night', night);
+  sky = []; store.set('sky', sky);
+  lanterns = []; moths = []; gust = null; gustTimer = rand(10, 16);
+  buildScene();
+  newConstellation();
+  say(`night ${night}`);
+}
+
+// ---------- sound ----------
+let ac = null;
+function audio() {
+  if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { } }
+  if (ac && ac.state === 'suspended') ac.resume();
+}
+const PENTA = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24];
+function tone(f, vol, len, when = 0) {
+  if (!ac || muted) return;
+  const t = ac.currentTime + when;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sine'; o.frequency.value = f;
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+  o.connect(g).connect(ac.destination);
+  o.start(t); o.stop(t + len + 0.05);
+}
+function chime(n, when = 0) {
+  const f = 392 * Math.pow(2, PENTA[n % PENTA.length] / 12);
+  tone(f, 0.11, 1.8, when); tone(f * 2.005, 0.035, 0.9, when);
+}
+function fanfare(n) { for (let i = 0; i < 4; i++) chime(n + i * 2, 0.12 * i); }
+function dawnSong() { [0, 2, 4, 7, 4, 9, 7, 12].forEach((n, i) => chime(n, 0.5 + i * 0.42)); }
+function thud() { tone(140, 0.05, 0.25); } // a moth bumping a lantern
+
+let noiseBuf = null;
+function whoosh(dur) {
+  if (!ac || muted) return;
+  if (!noiseBuf) {
+    noiseBuf = ac.createBuffer(1, ac.sampleRate * 5, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  const t = ac.currentTime, src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  src.buffer = noiseBuf; f.type = 'bandpass'; f.Q.value = 0.8;
+  f.frequency.setValueAtTime(260, t); f.frequency.linearRampToValueAtTime(900, t + dur / 2); f.frequency.linearRampToValueAtTime(300, t + dur);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.07, t + dur / 2); g.gain.linearRampToValueAtTime(0, t + dur);
+  src.connect(f).connect(g).connect(ac.destination);
+  src.start(t); src.stop(t + dur + 0.05);
+}
+
+function say(text) { msg = { text, t: 0 }; }
+
+// ---------- lanterns & moths ----------
+function spawnLantern() {
+  if (!houses.length) return;
+  const h = houses[(Math.random() * houses.length) | 0];
+  // mostly colours the sky still needs, sometimes any colour in play
+  let c = 0;
+  if (con && con.state === 'open') {
+    const need = con.pts.filter(p => !p.lit).map(p => p.c);
+    const nc = Math.max(...con.pts.map(p => p.c)) + 1;
+    c = need.length && Math.random() < 0.7 ? need[(Math.random() * need.length) | 0] : (Math.random() * nc) | 0;
+  }
+  lanterns.push({
+    x: h.x + h.w / 2, y: h.base - h.h - h.roof, vx: 0, vy: -10, c,
+    heat: 1, life: rand(24, 32), sway: rand(0, 6.28), hue: PAL[c].h + rand(-PAL[c].s, PAL[c].s), born: time, nibbled: 0,
+  });
+}
+
+function spawnMoth() {
+  const left = Math.random() < 0.5;
+  moths.push({ x: left ? -20 : W + 20, y: rand(0.15, 0.65) * H, vx: left ? 40 : -40, vy: 0,
+    flap: rand(0, 6.28), on: null, cool: 0, ox: 0, oy: 0, blows: 0, leaving: false });
+}
+
+function burst(x, y, n, hue) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, 6.28), s = rand(20, 110);
+    sparks.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.5, 1.2), age: 0, hue });
+  }
+}
+
+// ---------- input ----------
+let ptr = null;
+cv.addEventListener('pointerdown', e => {
+  audio(); cv.setPointerCapture(e.pointerId);
+  ptr = { x: e.clientX, y: e.clientY, t: performance.now() };
+});
+cv.addEventListener('pointermove', e => {
+  hover = { x: e.clientX, y: e.clientY };
+  if (!ptr) return;
+  const now = performance.now(), dt = Math.max(8, now - ptr.t) / 1000;
+  const dx = e.clientX - ptr.x, dy = e.clientY - ptr.y, dist = Math.hypot(dx, dy);
+  let vx = dx / dt, vy = dy / dt;
+  const m = Math.hypot(vx, vy);
+  if (m > 1600) { vx *= 1600 / m; vy *= 1600 / m; }
+  const steps = Math.max(1, Math.ceil(dist / 18));
+  for (let s = 1; s <= steps; s++) push(ptr.x + dx * s / steps, ptr.y + dy * s / steps, vx, vy);
+  dragged += dist;
+  trail.push({ x: e.clientX, y: e.clientY, t: time });
+  ptr = { x: e.clientX, y: e.clientY, t: now };
+});
+const release = () => { ptr = null; };
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+cv.addEventListener('pointerleave', () => { hover = null; });
+addEventListener('keydown', e => {
+  if (e.key === 'm' || e.key === 'M') { muted = !muted; store.set('muted', muted); say(muted ? 'sound off' : 'sound on'); }
+});
+addEventListener('resize', resize);
+
+// ---------- update ----------
+function update(dt) {
+  time += dt;
+  stepWind(dt);
+
+  if (phase === 'night') {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0 && lanterns.length < MAX_LANTERNS) { spawnLantern(); spawnTimer = rand(1.2, 2.2); }
+    mothTimer -= dt;
+    if (mothTimer <= 0 && moths.length < mothsFor(stage())) { spawnMoth(); mothTimer = rand(5, 10); }
+  } else {
+    dawnT += dt;
+    if (dawnT >= 16 && !dawnReset) { dawnReset = true; resetNight(); }
+    if (dawnT >= DAWN_LEN) phase = 'night';
+  }
+
+  updateLanterns(dt);
+  updateMoths(dt);
+
+  // stars
+  if (con && con.state === 'open') {
+    for (const p of con.pts) {
+      if (p.lit) continue;
+      const [sx, sy] = starPos(p);
+      for (const L of lanterns) {
+        if (L.heat < 0.12 || L.c !== p.c) continue;
+        if (Math.hypot(L.x - sx, L.y - sy) < 28) {
+          p.lit = true; p.litT = time;
+          L.heat = Math.min(1, L.heat + 0.3);
+          chime(con.pts.filter(q => q.lit).length - 1);
+          burst(sx, sy, 18, PAL[p.c].h + 15);
+          break;
+        }
+      }
+    }
+    if (con.pts.every(p => p.lit)) {
+      con.state = 'done'; con.t = 0;
+      woken++; store.set('woken', woken);
+      sky.push({ name: con.name, edges: con.edges, pts: con.pts.map(p => [+p.u.toFixed(4), +p.v.toFixed(4), p.c]) });
+      store.set('sky', sky);
+      fanfare(con.pts.length);
+      for (const p of con.pts) { const [sx, sy] = starPos(p); burst(sx, sy, 26, PAL[p.c].h + 20); }
+    }
+  } else if (con && con.state === 'done') {
+    con.t += dt;
+    if (con.t > 8) { if (sky.length >= NIGHT_LEN) startDawn(); else newConstellation(); }
+  }
+
+  if (phase === 'night' && stage() >= 3) {
+    gustTimer -= dt;
+    if (gustTimer <= 0 && !gust) {
+      gust = { y: rand(0.15, 0.6) * H, h: rand(0.12, 0.25) * H, dir: Math.random() < 0.5 ? -1 : 1, t: 0, dur: rand(2.5, 4) };
+      whoosh(gust.dur);
+      gustTimer = rand(12, 22);
+    }
+  }
+  if (gust && (gust.t += dt) > gust.dur) gust = null;
+  if (msg && (msg.t += dt) > 6) msg = null;
+
+  for (const m of motes) {
+    m.age += dt;
+    let [vx, vy] = sample(m.x, m.y);
+    vx += gustAt(m.y);
+    m.px = m.x; m.py = m.y;
+    m.x += (vx + breeze(m.x, m.y) * 0.8) * dt; m.y += (vy - 3) * dt;
+    m.spd = Math.hypot(vx, vy);
+    if (m.age > m.life || m.x < -10 || m.x > W + 10 || m.y < -10 || m.y > H) Object.assign(m, newMote());
+  }
+
+  for (const s of sparks) { s.age += dt; s.x += s.vx * dt; s.y += s.vy * dt; s.vx *= 0.96; s.vy = s.vy * 0.96 + 12 * dt; }
+  sparks = sparks.filter(s => s.age < s.life);
+  trail = trail.filter(t => time - t.t < 0.45);
+
+  if (dragged > 900 || woken > 0) hintAlpha = Math.max(0, hintAlpha - dt * 0.4);
+
+  // the moon crosses the sky as the night goes on
+  const prog = sky.length / NIGHT_LEN;
+  const mx = W * (0.12 + 0.76 * prog), my = H * (0.30 - Math.sin(prog * Math.PI) * 0.18);
+  if (!moon.set) { moon.x = mx; moon.y = my; moon.set = true; }
+  const k = Math.min(1, dt * 0.6);
+  moon.x += (mx - moon.x) * k; moon.y += (my - moon.y) * k;
+}
+
+function updateLanterns(dt) {
+  for (const L of lanterns) {
+    L.heat -= dt / L.life;
+    const [wvx, wvy] = sample(L.x, L.y);
+    const lift = 16 + 22 * Math.max(0, L.heat);
+    const txv = wvx + breeze(L.x, L.y) + gustAt(L.y) + Math.sin(time * 1.3 + L.sway) * 6;
+    const tyv = wvy - lift;
+    const k = Math.min(1, dt * 1.7);
+    L.vx += (txv - L.vx) * k; L.vy += (tyv - L.vy) * k;
+    L.x += L.vx * dt; L.y += L.vy * dt;
+    L.nibbled = Math.max(0, L.nibbled - dt);
+  }
+  lanterns = lanterns.filter(L => L.heat > 0 && L.y > -80 && L.x > -100 && L.x < W + 100);
+}
+
+function updateMoths(dt) {
+  for (const m of moths) {
+    m.flap += dt * 22;
+    m.cool = Math.max(0, m.cool - dt);
+    const [wvx, wvy] = sample(m.x, m.y);
+    const windHere = Math.hypot(wvx, wvy);
+
+    if (m.on && !lanterns.includes(m.on)) m.on = null;
+    if (m.on) {
+      const L = m.on;
+      m.x = L.x + m.ox + Math.sin(m.flap * 0.3) * 2; m.y = L.y + m.oy;
+      L.heat -= dt * 0.2; L.nibbled = 0.3;
+      if (windHere > 130) {                        // blown off
+        m.on = null; m.cool = 5; m.blows++;
+        if (m.blows >= 2) m.leaving = true;      // had enough: it heads home
+        m.vx = wvx * 1.4; m.vy = wvy * 1.4;
+      }
+      continue;
+    }
+
+    // drift toward the nearest warm lantern, jittering like moths do
+    let target = null, best = 280;
+    for (const L of lanterns) {
+      if (L.heat < 0.1) continue;
+      const d = Math.hypot(L.x - m.x, L.y - m.y);
+      if (d < best) { best = d; target = L; }
+    }
+    let sx = 0, sy = 0;
+    if (m.leaving) { sx = (m.x < W / 2 ? -1 : 1) * 90; sy = -20; target = null; }
+    else if (target && m.cool <= 0) { sx = (target.x - m.x) / best * 75; sy = (target.y - m.y) / best * 75; }
+    else { sx = Math.sin(time * 0.7 + m.flap * 0.01) * 30; sy = Math.cos(time * 0.5 + m.flap * 0.013) * 15; }
+    const dvx = wvx * 1.2 + gustAt(m.y) * 1.2 + sx, dvy = wvy * 1.2 + sy;
+    const k = Math.min(1, dt * 3);
+    m.vx += (dvx - m.vx) * k + rand(-1, 1) * 260 * dt;
+    m.vy += (dvy - m.vy) * k + rand(-1, 1) * 260 * dt;
+    m.x += m.vx * dt; m.y += m.vy * dt;
+
+    if (target && m.cool <= 0 && best < 13) {
+      m.on = target; m.ox = rand(-5, 5); m.oy = rand(-8, 2); thud();
+    }
+  }
+  moths = moths.filter(m => m.x > -160 && m.x < W + 160 && m.y > -160 && m.y < H + 60);
+}
+
+// ---------- draw ----------
+function mix(a, b, t) {
+  const pa = [1, 3, 5].map(i => parseInt(a.slice(i, i + 2), 16)), pb = [1, 3, 5].map(i => parseInt(b.slice(i, i + 2), 16));
+  return `rgb(${pa.map((v, i) => Math.round(v + (pb[i] - v) * t)).join(',')})`;
+}
+
+function drawHill(pts, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.moveTo(-20, H + 2);
+  for (const [x, y] of pts) ctx.lineTo(x, y);
+  ctx.lineTo(W + 20, H + 2); ctx.closePath(); ctx.fill();
+}
+
+function glow(x, y, r, rgba0) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, rgba0); g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill();
+}
+
+function dawnAmount() { return phase === 'dawn' && !dawnReset ? clamp((dawnT - 4) / 5, 0, 1) : 0; }
+
+function draw() {
+  const d = dawnAmount();
+  const sky0 = ctx.createLinearGradient(0, 0, 0, H);
+  sky0.addColorStop(0, mix('#060818', '#2c3a6b', d));
+  sky0.addColorStop(0.6, mix('#121433', '#9a6a94', d));
+  sky0.addColorStop(1, mix('#2a2148', '#f2a878', d));
+  ctx.fillStyle = sky0; ctx.fillRect(0, 0, W, H);
+
+  for (const s of bgStars) {
+    ctx.globalAlpha = (0.35 + 0.35 * Math.sin(time * s.s + s.p)) * (1 - d);
+    ctx.fillStyle = '#cfd8ff'; ctx.fillRect(s.x, s.y, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+
+  // moon
+  ctx.globalAlpha = 1 - d * 0.8;
+  ctx.globalCompositeOperation = 'lighter';
+  glow(moon.x, moon.y, 110, 'rgba(180,190,255,0.10)');
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = '#e9e6d6'; ctx.beginPath(); ctx.arc(moon.x, moon.y, 24, 0, 6.2832); ctx.fill();
+  ctx.fillStyle = mix('#0e1029', '#4a4f80', d); ctx.beginPath(); ctx.arc(moon.x + 9, moon.y - 5, 21, 0, 6.2832); ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // wind motes
+  ctx.lineWidth = 1; ctx.lineCap = 'round';
+  for (const m of motes) {
+    if (Number.isNaN(m.px)) continue;
+    const a = clamp(0.05 + m.spd / 500, 0, 0.55) * Math.min(1, m.age, m.life - m.age);
+    if (a <= 0.01) continue;
+    ctx.strokeStyle = `rgba(170,195,255,${a})`;
+    const sx = (m.x - m.px) * 3, sy = (m.y - m.py) * 3;
+    ctx.beginPath(); ctx.moveTo(m.x - sx, m.y - sy); ctx.lineTo(m.x, m.y); ctx.stroke();
+  }
+
+  drawSky(d);
+  if (con) drawConstellation();
+
+  drawHill(farHill, mix('#16142b', '#4a3557', d));
+  drawHill(nearHill, mix('#0b0a18', '#221a30', d));
+  drawHouses(d);
+  drawLanterns();
+  drawMoths();
+
+  // sparks + drag trail
+  ctx.globalCompositeOperation = 'lighter';
+  for (const s of sparks) {
+    ctx.fillStyle = `hsla(${s.hue},100%,75%,${1 - s.age / s.life})`;
+    ctx.fillRect(s.x - 1, s.y - 1, 2, 2);
+  }
+  if (trail.length > 1) {
+    ctx.lineWidth = 2;
+    for (let i = 1; i < trail.length; i++) {
+      const a = 0.25 * (1 - (time - trail[i].t) / 0.45);
+      ctx.strokeStyle = `rgba(160,190,255,${a})`;
+      ctx.beginPath(); ctx.moveTo(trail[i - 1].x, trail[i - 1].y); ctx.lineTo(trail[i].x, trail[i].y); ctx.stroke();
+    }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  if (phase === 'dawn') drawDawn();
+  drawHud();
+}
+
+function drawLanterns() {
+  for (const L of lanterns) {
+    const h = Math.max(0, L.heat), rise = Math.min(1, (time - L.born) * 2);
+    // dying or nibbled lanterns flicker
+    const flick = (h < 0.2 || L.nibbled > 0) ? 0.6 + 0.4 * Math.sin(time * 31 + L.sway * 7) : 1;
+    ctx.globalCompositeOperation = 'lighter';
+    glow(L.x, L.y, 14 + 34 * h, `hsla(${L.hue},100%,60%,${0.32 * h * rise * flick})`);
+    ctx.globalCompositeOperation = 'source-over';
+    const tilt = clamp(L.vx / 300, -0.4, 0.4);
+    ctx.save(); ctx.translate(L.x, L.y); ctx.rotate(tilt);
+    ctx.globalAlpha = (0.35 + 0.65 * Math.min(1, h * 2)) * (0.75 + 0.25 * flick);
+    ctx.fillStyle = `hsl(${L.hue},90%,${40 + 32 * h}%)`;
+    ctx.beginPath();
+    ctx.moveTo(-4, -7); ctx.lineTo(4, -7); ctx.lineTo(6, 6); ctx.lineTo(-6, 6); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = `hsl(${L.hue + 15},100%,${55 + 35 * h}%)`;
+    ctx.fillRect(-2.5, 2, 5, 3);
+    ctx.restore(); ctx.globalAlpha = 1;
+  }
+}
+
+function drawMoths() {
+  for (const m of moths) {
+    const w = Math.abs(Math.sin(m.flap)) * 5 + 1.5;
+    const ang = Math.atan2(m.vy, m.vx || 0.001);
+    ctx.save(); ctx.translate(m.x, m.y); ctx.rotate(m.on ? 0 : ang * 0.2);
+    ctx.fillStyle = 'rgba(214,204,182,0.85)';
+    ctx.beginPath(); ctx.ellipse(-3, 0, 3.5, w, -0.4, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(3, 0, 3.5, w, 0.4, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = 'rgba(90,78,64,0.95)';
+    ctx.beginPath(); ctx.ellipse(0, 0, 1.4, 3.6, 0, 0, 6.2832); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawHouses(d) {
+  for (const h of houses) {
+    ctx.fillStyle = mix('#0b0a18', '#221a30', d);
+    ctx.fillRect(h.x, h.base - h.h, h.w, h.h);
+    ctx.beginPath();
+    ctx.moveTo(h.x - 4, h.base - h.h); ctx.lineTo(h.x + h.w / 2, h.base - h.h - h.roof); ctx.lineTo(h.x + h.w + 4, h.base - h.h);
+    ctx.closePath(); ctx.fill();
+    for (const w of h.wins) {
+      if (!w.on) continue;
+      const f = (0.85 + 0.15 * Math.sin(time * 3 + w.f)) * (1 - d * 0.7);
+      ctx.globalCompositeOperation = 'lighter';
+      glow(w.x + 3, w.y + 3, 14, `rgba(255,170,70,${0.18 * f})`);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = `rgba(255,${190 + 30 * f | 0},110,${f})`;
+      ctx.fillRect(w.x, w.y, 6, 7);
+    }
+  }
+}
+
+function drawSky(d) {
+  // tonight's woken constellations, faint; hovering one brings it and its name back.
+  // At dawn they all shine together for a moment, then the morning washes them out.
+  const showOff = phase === 'dawn' && !dawnReset ? clamp(dawnT / 1.5, 0, 1) * (1 - d) : 0;
+  let hi = -1;
+  if (hover && !ptr && phase === 'night') {
+    let best = 22;
+    sky.forEach((c, i) => c.pts.forEach(([u, v]) => {
+      const dd = Math.hypot(u * W - hover.x, v * H - hover.y);
+      if (dd < best) { best = dd; hi = i; }
+    }));
+  }
+  const n = sky.length;
+  sky.forEach((c, i) => {
+    if (con && con.state === 'done' && i === n - 1) return; // the one still showing off
+    let a = i === hi ? 0.5 : 0.07 + 0.09 * ((i + 1) / n);
+    if (phase === 'dawn') a = Math.max(a * (1 - d), 0.6 * showOff);
+    if (a <= 0.005) return;
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = `rgba(255,225,170,${a})`;
+    for (const [p, q] of c.edges) {
+      ctx.beginPath(); ctx.moveTo(c.pts[p][0] * W, c.pts[p][1] * H); ctx.lineTo(c.pts[q][0] * W, c.pts[q][1] * H); ctx.stroke();
+    }
+    for (const [u, v, k] of c.pts) {
+      ctx.fillStyle = `hsla(${PAL[k || 0].h},70%,88%,${Math.min(1, a * 2.2)})`;
+      ctx.beginPath(); ctx.arc(u * W, v * H, i === hi || showOff > 0 ? 2.4 : 1.6, 0, 6.2832); ctx.fill();
+    }
+    if (i === hi) {
+      const xs = c.pts.map(p => p[0] * W), ys = c.pts.map(p => p[1] * H);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,232,190,0.75)';
+      ctx.font = 'italic 15px Georgia, serif';
+      ctx.fillText(c.name, (Math.min(...xs) + Math.max(...xs)) / 2, Math.max(...ys) + 26);
+    }
+  });
+}
+
+function drawConstellation() {
+  const done = con.state === 'done';
+  const fadeIn = Math.min(1, (time - con.born) / 1.5);
+  const fadeOut = done ? clamp((8 - con.t) / 1.5, 0, 1) : 1;
+  const A = fadeIn * fadeOut;
+  const colored = con.pts.some(q => q.c > 0);
+
+  const E = con.edges.length, prog = done ? clamp(con.t / 1.6, 0, 1) * E : 0;
+  ctx.lineWidth = 1.4;
+  con.edges.forEach(([a, b], k) => {
+    const pa = con.pts[a], pb = con.pts[b];
+    const [ax, ay] = starPos(pa), [bx, by] = starPos(pb);
+    if (done) {
+      const lp = clamp(prog - k, 0, 1);
+      if (lp <= 0) return;
+      ctx.strokeStyle = `rgba(255,225,160,${0.7 * A})`;
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ax + (bx - ax) * lp, ay + (by - ay) * lp); ctx.stroke();
+    } else if (pa.lit && pb.lit) {
+      ctx.strokeStyle = `rgba(255,225,160,${0.22 * A})`;
+      ctx.setLineDash([3, 5]);
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  });
+
+  for (const p of con.pts) {
+    const [x, y] = starPos(p);
+    const hue = PAL[p.c].h;
+    if (p.lit) {
+      const since = time - p.litT, pop = 1 + 1.6 * Math.exp(-since * 5);
+      ctx.globalCompositeOperation = 'lighter';
+      glow(x, y, 26 * pop, colored ? `hsla(${hue},90%,70%,${0.45 * A})` : `rgba(255,220,150,${0.45 * A})`);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = `rgba(255,248,225,${A})`;
+      ctx.beginPath(); ctx.arc(x, y, 3.2 * pop, 0, 6.2832); ctx.fill();
+    } else {
+      const pulse = 0.5 + 0.5 * Math.sin(time * 2 + x);
+      const tint = colored ? `hsla(${hue},85%,72%,` : 'rgba(200,210,255,';
+      ctx.strokeStyle = `${tint}${((colored ? 0.22 : 0.10) + 0.14 * pulse) * A})`;
+      ctx.lineWidth = colored ? 1.5 : 1;
+      ctx.beginPath(); ctx.arc(x, y, 9 + 3 * pulse, 0, 6.2832); ctx.stroke();
+      ctx.fillStyle = `${tint}${0.6 * A})`;
+      ctx.beginPath(); ctx.arc(x, y, 2, 0, 6.2832); ctx.fill();
+    }
+  }
+
+  if (done) {
+    const ta = clamp((con.t - 1.2) / 1, 0, 1) * fadeOut;
+    const xs = con.pts.map(p => p.u * W), ys = con.pts.map(p => p.v * H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = `rgba(255,232,190,${0.9 * ta})`;
+    ctx.font = 'italic 22px Georgia, serif';
+    ctx.fillText(con.name, (Math.min(...xs) + Math.max(...xs)) / 2, Math.max(...ys) + 40);
+  }
+}
+
+function drawDawn() {
+  // the night's summary, then a fade through black into the next night
+  if (!dawnReset) {
+    const ta = clamp((dawnT - 8.5) / 1.2, 0, 1) * clamp((14 - dawnT) / 1.2, 0, 1);
+    if (ta > 0) {
+      const names = store.get('sky', []).map(c => c.name);
+      ctx.textAlign = 'center';
+      ctx.shadowColor = `rgba(40,20,50,${0.6 * ta})`; ctx.shadowBlur = 12;
+      ctx.fillStyle = `rgba(255,244,228,${0.95 * ta})`;
+      ctx.font = 'italic 30px Georgia, serif';
+      ctx.fillText(`the end of night ${night}`, W / 2, H * 0.26);
+      ctx.font = 'italic 18px Georgia, serif';
+      ctx.fillStyle = `rgba(255,236,214,${0.85 * ta})`;
+      names.forEach((nm, i) => ctx.fillText(nm, W / 2, H * 0.26 + 46 + i * 28));
+      ctx.shadowBlur = 0; ctx.shadowColor = 'transparent';
+    }
+  }
+  const b = dawnT < 16 ? clamp((dawnT - 14) / 2, 0, 1) : clamp(1 - (dawnT - 16) / 1.5, 0, 1);
+  if (b > 0) { ctx.fillStyle = `rgba(5,6,15,${b})`; ctx.fillRect(0, 0, W, H); }
+}
+
+function drawHud() {
+  ctx.textAlign = 'center';
+  if (hintAlpha > 0) {
+    ctx.fillStyle = `rgba(210,215,255,${0.75 * hintAlpha})`;
+    ctx.font = '15px Georgia, serif';
+    ctx.fillText('drag across the sky to make wind — carry the lanterns to the faint stars', W / 2, H - 76);
+    ctx.font = '12px Georgia, serif';
+    ctx.fillStyle = `rgba(210,215,255,${0.5 * hintAlpha})`;
+    ctx.fillText('m mutes', W / 2, H - 56);
+  }
+  if (msg) {
+    const a = Math.min(1, msg.t * 2, (6 - msg.t) / 1.5);
+    ctx.fillStyle = `rgba(255,232,190,${0.8 * a})`;
+    ctx.font = 'italic 16px Georgia, serif';
+    ctx.fillText(msg.text, W / 2, 40);
+  }
+  if (phase === 'night') {
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(210,215,255,0.5)';
+    ctx.font = '13px Georgia, serif';
+    ctx.fillText(`night ${night} · ${sky.length} / ${NIGHT_LEN}`, W - 16, H - 14);
+  }
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+
+resize();
+if (sky.length >= NIGHT_LEN) startDawn(); else newConstellation();
+for (let i = 0; i < 3; i++) { spawnLantern(); lanterns[i] && (lanterns[i].y -= i * 60); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
